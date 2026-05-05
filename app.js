@@ -1,6 +1,8 @@
 // import packages
 const express = require('express'); // express package
 const morgan = require('morgan'); // logging middleware
+const AppError = require('./utils/appError');
+const globalErrorHandler = require('./controllers/errorController');
 
 // import routers
 const tourRouter = require('./routes/tourRoutes');
@@ -28,6 +30,17 @@ app.use(express.static(`${__dirname}/img`));
 // bind routers with specified paths
 app.use('/api/v1/tours', tourRouter);
 app.use('/api/v1/users', userRouter);
+
+// handle undefined routes requests
+// put it at the end, so it will be reached only if there is no matching route
+app.all('*', (req, res, next) => {
+  next(new AppError(`Can't find ${req.originalUrl}`, 404));
+});
+
+// global error handling middleware
+// Note: we didn't specify any route because it will be called
+// by express automatically when next(err) is passed from any middleware
+app.use(globalErrorHandler);
 
 // =========================================================== //
 
@@ -786,3 +799,331 @@ name: {
 13. do data validation.
 */
 
+/* ## Debugging Nodejs
+You can debug Nodejs code using vs code but google released an amazing debugger tool called `ndb` stands for node debugger.
+```bash
+npm i ndb --save-dev
+
+# but it is better to install it globally
+npm i -g ndb
+```
+
+To start the debugger, run `ndb server.js`, you can add it as an npm script for simplicity.
+```json
+"scripts": {
+  "debug": "ndb server.js"
+}
+```
+
+Break Points : our code will freeze there and we can then take a look at all our variables and move step by step.
+
+
+After stopping at a break point, you can do some actions:
+1. Resume the execution: it will continue to the next break point.
+2. Step: it executes the next line of code.
+3. Step out : it will step out of the function.
+4. Step in : it will step into the function.
+
+
+Notes:
+- You can explore the middleware stack: Local -> app -> _router -> stack.
+- With each middleware, there is `regexp` field that defines routes for whuch it applies.
+- to explore all environments variables: Global -> process -> env
+*/
+
+/* ## Handling Undefined Routes
+  - express automatically handles undefined routes and send a 404 response with an html page.
+  - we define our route to handle undefined routes and place it after all routes. 
+
+```js
+// `app.all` runs for all HTTP methods
+// `*` means all, but as we put it after all routes so 
+// it will be reached only if there is no matching route
+app.all('*', (req, res, next) => {
+  res.status(404).json({
+    status: 'fail',
+    message: `Can't find ${req.originalUrl} on this server!`
+  });
+}); 
+```
+*/
+
+/* ## Error Handling
+  ### Overview
+  - Operational Errors : they problems that maybe happen at some point. so we just need to handle them in advance. They like invalid path accessed, invalid user input, request timeout, and more.
+  - Programming Errors : They are bugs that we developers introduce into our code.
+
+  Error handling that we want to implement aims for catch the opertional errors.
+
+  We create a central error handling middleware that handle all errors and send a pretty response.
+
+  The beauty of creating a central error handling middleware is the separation of concept as once we catch an error we send it the central middleware, not handling it in controllers or routers.
+
+  ### Implement a Global Error Handling Middelware
+  - to define an error handling middleware, only gives four arguments to the middleware function and express automatically recognize it as an error handling middleware.
+  - this middleware will be called when an error is happened.
+  - arguments ordering: (err, req, res, next)
+  
+  ```js
+  app.use((err, req, res, next) => {
+    // default error cause will be errors not coming from us so it hasn't a predefinied status code
+    err.statusCode = err.statusCode || 500;
+    err.status = err.status || 'error';
+
+    res.status(err.statusCode).json({
+      status: err.status,
+      message: err.message
+    })
+  })
+  ```
+
+  ### Create Error
+  we define the error, then we call next() but with passing the error object. When we pass an argument to next() method, express automatically know that there was an error, so express will skip all the rest middlewares in the stack and call our global error handling middleware.  
+  - `Error` constructor takes the error message as an argument.
+
+  ```js
+  // Define an Error Handling Undefined Routes
+  app.all('*', (req, res, next) => {
+    // define an error
+    const err = new Error(`Can't find ${req.originalUrl} on this server!`);
+    err.status = 'fail';
+    err.statusCode = 404;
+    // call our global error handling middleware  
+  })
+  ```
+
+  ### Create Error Class
+  - we create an error class inherits from the built-in error.
+  - we add `this.isOpertional=true` so we can test for this property and only send error message back to the client for opertional errors. We do that to don't send messages for programming errors to the client.
+
+  ```js
+  // create an error class
+  class AppError extends Error {
+    constructor(message, statusCode) {
+      // built-in error excepts only the message
+      super(message);
+
+      this.statusCode = statusCode;
+      this.status = `${statusCode}`.startsWith('4') ? 'fail' : 'error';
+      this.isOpertional = true;
+
+      Error.captureStackTrace(this, this.constructor);
+    }
+  }
+
+  module.export = AppError;
+  ```
+
+  ```js
+  // create an error from our class
+  const AppError = require('./utils/appError'); 
+
+  app.all('*', req, res, next) => {
+    next(new AppError(`Can't find ${req.originalUrl} on this server!`, 404));
+  }
+  ```
+
+  ### Better Error Handling Middelware
+  we will need to build different functions to handle different types of errors so we should put all these functions in the same file and then import them app.js
+
+  we can create this file in our controller folder: `errorController.js`
+
+  ```js
+  // errorController.js
+  module.exports = (err, req, res, next) => {
+    err.statusCode = err.statusCode || 500;
+    err.status = err.status || 'error';
+
+    res.status(err.statusCode).json({
+      status: err.status,
+      message: err.message
+    })
+  }
+  ```
+
+  ```js
+  // app.js
+  const globalErrorHandler = require('./controllers/errorController');
+
+  // put this after all routes
+  app.use(globalErrorHandler);
+  ```
+
+  ### Catching Errors in Async Functions
+  - we pass `createTour` function to `catchAysnc` function.
+  - `catchAysnc` function returns anonymous function that calls the original `createTour` function and catch the error if there.
+  - if an error is happened, we pass a variable to next function.
+
+  ```js
+  const catchAysnc = fn => {
+    return (req, res, next) => {
+      fn(req, res, next).catch(next);
+    };
+  };
+  
+  exports.createTour = catchAysnc(async (req, res, next) => {
+    const newTour = await Tour.create(req.body);
+
+    res.status(201).json({
+      status: 'success',
+      data: { tour: newTour }
+    })
+  });
+  ```
+
+  The instructor has moved `catchAysnc` function into a separated file.
+
+  ## Send Different Error Messages (Production vs Development)
+  - in development, we want much details about the error as possible.
+
+  ```js
+  // errorController.js
+  const AppError = require('./utils/appError');
+  
+  const sendErrorDev = (err, res) => {
+    res.status(err.statusCode).json({
+      status: err.status,
+      error: err,
+      message: err.message,
+      stack: err.stack
+    });
+  };
+
+  const sendErrorProd = (err, res) => {
+    if (err.isOpertional) {
+      res.status(err.statusCode).json({
+        status: err.status,
+        message: err.message
+      });
+    // with programming or unknown errors, don't leak error details
+    } else {
+      // log the error
+      console.error('ERROR', err);
+
+      // send a generic message
+      res.status(500).json({
+        status: 'error',
+        message: 'Something went wrong!'
+      });
+    }
+  };
+
+  module.exports = (err, req, res, next) => {
+    err.statusCode = err.statusCode || 500;
+    err.status = err.status || 'error';
+  
+    if (process.env.NODE_ENV == 'development') {
+      sendErrorDev(err, res);
+    } else if (process.env.NODE_ENV == 'production') {
+      sendErrorProd(err, res);
+    }
+  };
+  ```
+
+  ## Mark Error as Opertional
+  - instructor creates `error` variable because otherwise he does that `err = handleCastError(err);` which means modifying the original error object and that a bad practice.
+  
+  ```js
+  // errorController.js
+
+  // Handling cast errors (ex. invalid database IDs)
+  const handleCastErrorDB = err => {
+    return new AppError(`Invalid ${err.path}: ${err.value}.`, 400);
+  }
+  
+  // Handling duplicate for unique values
+  // - here unlike cast errors, there is no specific name for the error 
+  // because it comes from mongodb not from mongoose, but it comes with
+  // unique code so we catch the error using it
+  // - the duplicate value is in `errmsg` attribute between two quotes
+  // so we are going to use regular expression to extract it
+  const handleDuplicateFieldsDB = err => {
+    const value = err.errmsg.match(/(["'])(\\?.)*?\1/)[0];
+    const message = `Duplicate field value: ${value}. Please use another value!`;
+    return new AppError(message, 400);
+  }
+
+  // Handling mongoose validation errors
+  const handleValidationErrorDB = err => {
+    const errors = Object.values(err.errors).map(el => el.message);
+    const message = `Invalid input data. ${errors.join('. ')}`;
+    return new AppError(message, 400);
+  }
+
+  module.exports = (err, req, res, next) => {
+    err.statusCode = err.statusCode || 500;
+    err.status = err.status || 'error';
+
+    if (process.env.NODE_ENV == 'development') {
+      sendErrorDev(err, res);
+    } else if (process.env.NODE_ENV == 'production') {
+      let error = {...err};
+
+      if (error.name === 'CastError') error = handleCastErrorDB(error);
+      if (err.name === 'ValidationError') error = handleValidationErrorDB(error);
+      if (error.code === '11000') error = handleDuplicateFieldsDB(error);
+      
+
+      sendErrorProd(error, res);
+    }
+  };
+  ```
+
+  ## Handling unhandled promise rejections
+  - They are errors that happen outside our express app. For example, a problem in the connection to mongodb. Our global handler doesn't catch these errors as they happen outside our express app.
+  - When an unhandled promise rejection happens, that means there is a promise has rejected but is not handled anywhere.
+  - For a something like the connection to mongodb, we can easily go and handle that connection by adding catch method to `mongoose.connect()`, but of course there are several places that may happen that error and we don't pre handled it so we can create a global handler for these. 
+
+  When an unhandled promise rejection happens, process object will omit an object called unhandled rejection, we can listen to that event.
+  ```js
+  process.on('unhandledRejection', err => {
+    console.log('UNHANDLER REJECTION! shutting down...')
+    console.log(err.name, err.message);
+    
+    server.close(() => {
+      process.exit(1);
+    });
+  });
+  ```
+
+  Notes:
+  - we can shutdown our app using `process.exit(1)` but this is very arbupt way of ending a program because this will immediately abort all the requests that are currently still running, so what we typically do is to shutdown gracefully by first closing the server using `server.close`, by using this function, we give the server the time to dealing pended or currently handling requests.
+  - The app crashes with our behavior, but in production, should there is a tool that reload the server again when it gets crash.
+
+  ## Catch uncaught exceptions
+  All errors that happen in the synchronous code but not handled anywhere are called uncaught exceptions.
+
+  An example of uncaught exception is logging undefined variable `console.log(x)`.
+
+  To handled these errors, we listen `uncaughtException` event.
+
+  ```js
+  // server.js
+  process.on('uncaughtException', err => {
+    console.log('UNCAUGHT EXCEPTION! shutting down...');
+    console.log(err.name, err.message);
+    server.close(() => {
+      process.exit(1);
+    });
+  });
+  ```
+
+  Notes:
+  - In nodejs is not really a good practice to just blindly rely on the two global handlers we have created. Ideally errors should really be handled right where they occur.
+  - These two handlers should be at the very top of our code before any other code is really executed because if we execute `console.log(x)` before defining the handler, our handler will not catch the exception.
+  - we don't need to use server.close() for uncaught exceptions because they are not gonna happen asynchronously.
+  - When there is an error inside any middleware, automatically will go to the error-handling middleware we have created event this error is uncaught exceptions. try to put `console.log(x)` in any middelware. 
+*/
+
+/*
+01. Handle requests to undefinied routes.
+02. Create a global error handling middleware.
+03. Create a class for app errors.
+04. Create a method to catch errors async functions automatically.
+05. Outputs different details based on production or development.
+06. Handle invalid value for database fields.
+07. Handle duplicate database fields.
+08. Handle Mongoose validation errors.
+09. Handle unhandled Promise errors anywhere in nodejs app.
+10. Handle uncaught errors anywhere in nodejs app.
+*/
